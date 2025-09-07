@@ -2,7 +2,9 @@ import ply.lex as lex
 import ply.yacc as yacc
 import math
 import statistics
-
+import struct
+import time
+from datetime import datetime
 # Define parse tree
 class ParseTreeNode:
     def __init__(self, type, value=None, valueType=None, children=None):
@@ -15,6 +17,89 @@ class ParseTreeNode:
         if not self.children:
             return f"{self.type}({self.value})"
         return f"{self.type}({self.value}, {self.valueType}, {', '.join(map(str, self.children))})"
+
+
+class CustomVariable:
+    def __init__(self, var_type, value, name, description):
+        self.type = var_type
+        self.value = value
+        self.size = self._get_size(value)
+        self.status = self._get_status_bytes()
+        self.timestamp1 = self._get_timestamp()
+        self.timestamp2 = self._get_timestamp()
+        self.name = name
+        self.description = description
+
+    def _get_size(self, value):
+        if self.type == 'int':
+            return struct.calcsize('q')  # 8bytes
+        elif self.type == 'float':
+            return struct.calcsize('d')  # double 8 bytes
+        elif self.type == 'uint8':
+            return struct.calcsize('B')  # uint8 1 byte
+        elif self.type == 'uint16':
+            return struct.calcsize('H')  # uint16 2 bytes
+        elif self.type == 'uint64':
+            return struct.calcsize('I')
+        elif self.type == 'sint64':
+            return struct.calcsize('q')
+        elif self.type == 'sint16':
+            return struct.calcsize('h')
+        elif self.type == 'double':
+            return struct.calcsize('d')
+        elif self.type == 'string':
+            return len(value.encode('utf-8'))
+        elif self.type == 'bytes':
+            return len(value)
+
+    def _get_status_bytes(self):
+        return 0  # Default status: 0
+
+    def _get_timestamp(self):
+        sec = int(time.time())
+        msec = int((time.time() * 1000) % 1000)
+        return {
+            'sec': struct.pack('I', sec),
+            'msec': struct.pack('H', msec)
+        }
+    def unpack_timestamp(self, timestamp):
+        # Unpack the timestamp bytes into integers (seconds and milliseconds)
+        sec = struct.unpack('I', timestamp['sec'])[0]
+        msec = struct.unpack('H', timestamp['msec'])[0]
+        return (sec, msec)
+
+    def parse_value(self):
+        if self.type == 'int':
+            return int(self.value)
+        elif self.type == 'float' or self.type == 'double':
+            return float(self.value)
+        elif self.type == 'uint8':
+            return struct.unpack('B', self.value)[0]
+        elif self.type == 'uint16':
+            return struct.unpack('H', self.value)[0]
+        elif self.type == 'uint32':
+            return struct.unpack('I', self.value)[0]
+        elif self.type == 'uint64':
+            return struct.unpack('Q', self.value)[0]
+        elif self.type == 'sint16':
+            return struct.unpack('h', self.value)[0]
+        elif self.type == 'sint64':
+            return struct.unpack('q', self.value)[0]
+        elif self.type == 'string':
+            return str(self.value)
+        elif self.type == 'bytes':
+            return bytes(self.value)
+        else:
+            raise ValueError(f"Unsupported type for parsing: {self.type}")
+
+    def evaluate_expression(self, expression):
+        try:
+            return eval(expression)
+        except Exception as e:
+            if isinstance(self.value, bytes) and 'int' in str(e):
+                raise ValueError("Cannot add an integer to bytes directly. Consider converting the types.")
+        raise ValueError(f"Error evaluating expression: {e}")
+
 
 class MyParser:
     reserved = {
@@ -36,7 +121,7 @@ class MyParser:
     tokens = [
         'NUMBER', 'COMMA', 'PLUS', 'MINUS', 'MULT', 'DIV', 'GT', 'LT',
         'LPAREN', 'RPAREN', 'VAR', 'RBRACKET', 'LBRACKET', 'EQUALS',
-        'BITWISE_AND', 'BITWISE_OR', 'BITWISE_XOR'
+        'BITWISE_AND', 'BITWISE_OR', 'BITWISE_XOR','DOT'
     ] + list(reserved.values())
 
     t_PLUS = r'\+'
@@ -54,6 +139,7 @@ class MyParser:
     t_BITWISE_AND = r'\&'
     t_BITWISE_OR = r'\|'
     t_BITWISE_XOR = r'\^'
+    t_DOT=r'\.'
 
     precedence = (
         ('left', 'PLUS', 'MINUS'),
@@ -121,14 +207,51 @@ class MyParser:
                 | SQRT LPAREN expr_list RPAREN
                 | MEAN LPAREN expr_list RPAREN
                 | ITE LPAREN expr COMMA expr COMMA expr RPAREN'''
-        if p[1]=='ITE':
-            p[0]= ParseTreeNode(type='ITE', value= p[1], valueType='mixed',children=[p[3],p[5],p[7]])
+        if p[1] == 'ITE':
+            p[0] = ParseTreeNode(type='ITE', value=p[1], valueType='mixed', children=[p[3], p[5], p[7]])
         else:
             p[0] = ParseTreeNode(type="FUNCTIONCALL", value=p[1], valueType="function", children=p[3])
 
+        # Check if a dot notation follows the function result
+        if isinstance(p[1], str) and '.' in p[1]:
+            var_name, attr = p[1].split('.')
+            p[0] = ParseTreeNode(type='DOT', value=f'{var_name}.{attr}', valueType='attribute', children=[p[3]])
+
+
+    def p_expression_dot(self, p):
+        '''expr : expr DOT VAR'''
+        base = p[1]
+    # Ensure base is substituted correctly to handle CustomVariable attributes
+        base = self.substitute_val(base)
+        # Now handle the base as a CustomVariable and attribute access
+        if isinstance(base, CustomVariable):
+            attr = p[3]  # Attribute after the dot
+            if hasattr(base, attr):
+                attr_value = getattr(base, attr)
+                if attr == "timestamp1" or attr == "timestamp2":
+                # Unpack the timestamp if it's one of the timestamp attributes
+                    timestamp_data = getattr(base, attr)
+                    sec, msec = base.unpack_timestamp(timestamp_data)
+                    attr_value = (sec, msec)
+            # Ensure you return the correct value type
+                if isinstance(attr_value, (int, float)):
+                    p[0] = ParseTreeNode(type="NUMBER", value=attr_value, valueType="float" if isinstance(attr_value, float) else "int")
+                else:
+                    raise ValueError(f"Unsupported attribute type for '{attr}' in CustomVariable.")
+            else:
+                raise AttributeError(f"CustomVariable does not have an attribute '{attr}'.")
+
+        else:
+            raise ValueError(f"Unsupported DOT base type: {base.type}")
+        
+
     def p_expression_array(self, p):
         '''expr : VAR LBRACKET expr RBRACKET'''
-        p[0] = ParseTreeNode(type="Array", value=p[1], valueType="array", children=[p[3]])
+        var_name = p[1]  # The array variable
+        index_expr = p[3]  # The expression inside the brackets (index)
+    
+        p[0] = ParseTreeNode(type="Array", value=var_name, valueType="array", children=[index_expr])
+    
 
     def p_expression_var(self, p):
         '''expr : VAR'''
@@ -145,66 +268,102 @@ class MyParser:
     def p_error(self, p):
         raise SyntaxError(f"Syntax error at '{p.value}'") if p else SyntaxError("Syntax error at EOF")
 
+ 
+
     def substitute_val(self, node):
+        if node is None:
+            raise ValueError("Cannot substitute values for a None node.")
+
+    # Handle NUMBER types
         if node.type == "NUMBER":
             return node
+
+    # Handle variable substitution
         elif node.type == "VAR":
             value = self.variable_dict.get(node.value)
-            if value is None:
+            if isinstance(value, CustomVariable):
+                if isinstance(value.value, list):
+                    return ParseTreeNode(type="ARRAY", value=value.value, valueType="array")
+                if hasattr (value, 'timestamp1'):
+                    timestamp_value= self.unpack_timestamp(value.timestamp1)
+                    return ParseTreeNode(type="TIMESTAMP", value= timestamp_value, valueType="timestamp")
+                elif hasattr (value, 'timestamp2'):
+                    timestamp_value= self.unpack_timestamp(value.timestamp2)
+                    return ParseTreeNode(type="TIMESTAMP", value= timestamp_value, valueType="timestamp")
+                return ParseTreeNode(type="NUMBER", value= value.value, valueType= value.type)
+            elif value is None:
                 raise ValueError(f"Variable '{node.value}' is not defined.")
-            if isinstance(value, list):
-                return ParseTreeNode(
-                    type="LIST", value=value, valueType="list",
-                    children=[ParseTreeNode(type="NUMBER", value=v, valueType="float" if isinstance(v, float) else "int") for v in value]
-                )
-            elif isinstance(value, (int, float)):
-                return ParseTreeNode(type="NUMBER", value=value, valueType="float" if isinstance(value, float) else "int")
-            else:
-                raise ValueError(f"Variable '{node.value}' must be a number or list.")
+        # If variable is not CustomVariable, assume it's a primitive type (int/float)
+            return ParseTreeNode(type="NUMBER", value=value, valueType="float" if isinstance(value, float) else "int")
+    
+    
+    # Handle DOT notation (e.g., a.value)
+        elif node.type == "DOT":
+            base = self.substitute_val(node.children[0])  # Get the base value
+
+            if isinstance(base, CustomVariable):  # If base is a CustomVariable
+                attr = node.value  # Get the attribute to access
+                if hasattr(base, attr):
+                    attr_value = getattr(base, attr)
+                # Handle different types of attribute values
+                    if isinstance(attr_value, dict):
+                        return ParseTreeNode(type="DICT", value=attr_value, valueType="dict")
+                    elif isinstance(attr_value, (int, float)):
+                        return ParseTreeNode(type="NUMBER", value=attr_value, valueType="int" if isinstance(attr_value, int) else "float")
+                    elif isinstance(attr_value, bytes):
+                        
+                    # Handle timestamp attributes
+                        if attr == "timestamp1" or attr == "timestamp2":
+                            timestamp_data = getattr(base, attr)
+                            sec, msec = base.unpack_timestamp(timestamp_data)
+                            attr_value = (sec, msec)
+                        return ParseTreeNode(type="NUMBER", value=attr_value, valueType="int")
+                    elif isinstance(attr_value, CustomVariable):
+                        return attr_value
+                    else:
+                        raise ValueError(f"Unsupported attribute type for '{attr}' in CustomVariable.")
+                else:
+                    raise AttributeError(f"CustomVariable does not have an attribute '{attr}'.")
+
+            raise ValueError(f"Unsupported DOT base type: {base.type}")
+
+   
+        elif node.type == "Array":
+            array_var = self.substitute_val(ParseTreeNode(type="VAR", value=node.value))  # Resolve 'a'
+    
+            if not isinstance(array_var.value, list):
+                raise TypeError(f"Expected a list for '{node.value}', but got {type(array_var.value)}")
+
+            index = self.evaluate(node.children[0])  # Get the index
+            if not isinstance(index, int):
+                raise TypeError(f"Array index must be an integer, got {type(index)}")
+
+            if 0 <= index < len(array_var.value):
+                element_value = array_var.value[index]
+                if isinstance(element_value, CustomVariable):
+                    return element_value
+                return CustomVariable(var_type="float" if isinstance(element_value, float) else "int",
+                                  value=element_value, name=f"{node.value}[{index}]", description="Array Element")
+            raise IndexError(f"Index {index} out of range for array '{node.value}'")
+
+            
+    # Handle binary operations (e.g., addition, subtraction, etc.)
         elif node.type == "BinOp":
             left = self.substitute_val(node.children[0])
             right = self.substitute_val(node.children[1])
-            if left.type == "LIST" or right.type == "LIST":
-                return self.handle_list_binop(node, left, right)
             return ParseTreeNode(type="BinOp", value=node.value, children=[left, right], valueType=node.valueType)
+
+    # Handle function calls (e.g., SIN, COS, etc.)
         elif node.type == "FUNCTIONCALL":
-            return ParseTreeNode(
-                type="FUNCTIONCALL", value=node.value, valueType=node.valueType,
-                children=[self.substitute_val(child) for child in node.children]
-            )
-        elif node.type == "Array":
-            array_name = node.value
-            index = self.evaluate(self.substitute_val(node.children[0]))
-            array = self.variable_dict.get(array_name)
-            if not isinstance(array, list) or not (0 <= index < len(array)):
-                raise IndexError(f"Array '{array_name}' index '{index}' out of range.")
-            return ParseTreeNode(type="NUMBER", value=array[index], valueType="int" if isinstance(array[index], int) else "float")
+            func = getattr(math, node.value.lower(), None)
+            if not func:
+                raise ValueError(f"Function '{node.value}' is not supported.")
+            arg = self.evaluate(self.substitute_val(node.children[0]))
+            return ParseTreeNode(type="NUMBER", value=func(arg), valueType="float")
+
+    # Return the node if no specific case is matched
         return node
-
-    def handle_list_binop(self, node, left, right):
-        if left.type == "LIST" and right.type == "LIST":
-            if len(left.children) != len(right.children):
-                raise ValueError("Lists must have the same length for binary operations.")
-            # return ParseTreeNode(
-            #     type="LIST", value=None, valueType="list",
-            #     children=[ParseTreeNode(type="BinOp", value=node.value, children=[l, r]) for l, r in zip(left.children, right.children)]
-            # )
-            # Sum the elements of both lists
-            left_sum = sum(self.evaluate(child) for child in left.children)
-            right_sum = sum(self.evaluate(child) for child in right.children)
-        
-        # Now perform the binary operation between the summed values
-            return ParseTreeNode(
-                type="NUMBER",  # The result is a single number
-                value=self.perform_operation(node.value, left_sum, right_sum),  # Apply the binary operation
-                valueType="float" if isinstance(left_sum, float) or isinstance(right_sum, float) else "int"
-            )
-        elif left.type=='LIST':
-            return ParseTreeNode(type='LIST', value= None,valueType='list', children=[ParseTreeNode(type='BinOp', value= node.value, children=[child, right]) for child in left.children])
-        elif right.type=='LIST':
-            return ParseTreeNode(type='LIST',value= node.value, valueType='list', children=[ParseTreeNode(type='BinOp', value= node.value, children=[left,child]) for child in right.children])
-        raise ValueError("Invalid operation between list and scalar.")
-
+    
     def evaluate(self, node):
         if node.type == "NUMBER":
             return node.value
@@ -215,29 +374,18 @@ class MyParser:
         elif node.type == "FUNCTIONCALL":
             args = [self.evaluate(child) for child in node.children]
             return self.perform_function(node.value, args)
-        elif node.type == "LIST":
-            return [self.evaluate(child) for child in node.children]
+        elif node.type=="FUNCTIONCALL_DOT":
+            func_result = self.evaluate(node.children[0])
+            if hasattr(func_result, node.value):
+                return getattr(func_result, node.value)
         elif node.type == "Array":
-            return self.evaluate(self.substitute_val(node))
-        elif node.type == "ITE":
-        # Evaluate the condition
-            condition = self.evaluate(node.children[0])
-            if not isinstance(condition, (int, float, bool)):
-                raise ValueError(f"Condition in ITE must evaluate to a boolean or numeric type, got {type(condition)}")
-        
-        # Interpret numeric values as boolean (0 = False, non-zero = True)
-            condition = bool(condition)
-        
-        # Evaluate and return the "then" or "else" branch
-            if condition:
-                return self.evaluate(node.children[1])
-            else:
-                return self.evaluate(node.children[2])
-        raise ValueError(f"Cannot evaluate node of type '{node.type}'.")
-
-
+            return self.substitute_val(node)
+        else:
+            raise AttributeError(f"Function result does not have attribute '{node.value}'.")
+        return node.value
 
     def perform_operation(self, op, left, right):
+        
         if op == '+':
             return left + right
         elif op == '-':
@@ -259,16 +407,7 @@ class MyParser:
         raise ValueError(f"Unknown operator '{op}'.")
 
     def perform_function(self, func, args):
-        def flatten(lst):
-            result = []
-            for item in lst:
-                if isinstance(item, list):
-                    result.extend(flatten(item))
-                else:
-                    result.append(item)
-            return result
-
-        args = flatten(args)
+        args = [self.evaluate(arg) for arg in args]
         if func == "SIN":
             return math.sin(args[0])
         elif func == "COS":
@@ -289,8 +428,6 @@ class MyParser:
             return math.log10(args[0])
         elif func == "LN":
             return math.log(args[0])
-        elif func=='ASIN':
-            return math.asin(args[0])
         elif func == "EXPONENTIAL":
             return math.exp(args[0])
         raise ValueError(f"Unknown function '{func}'.")
